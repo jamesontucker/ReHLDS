@@ -126,7 +126,31 @@ static void LsVoice_Feed(client_t *cl, const char *data, int len)
 	buf[7] = (uid >> 16) & 0xFF;
 	buf[8] = (uid >> 24) & 0xFF;
 	Q_memcpy(buf + 9, data, len);
-	NET_SendPacket(NS_SERVER, 9 + len, buf, s_to);
+
+	// Its own socket, on 127.0.0.1: the server's socket can't send to 127.0.0.1 when it's bound
+	// to one address (+ip 192.168.x.y, what the app starts servers with; Windows refuses with
+	// WSAEADDRNOTAVAIL, Linux sends it from the LAN address). Opened once; if that fails, the
+	// server's socket as before.
+	// (NET_IPSocket says it failed with INVALID_SOCKET, or 0 in a build without REHLDS_FIXES)
+	static SOCKET s_sock;
+	static bool s_tried = false, s_own = false;
+	if (!s_tried)
+	{
+		s_tried = true;
+		char lo[] = "127.0.0.1";
+		s_sock = NET_IPSocket(lo, -1, FALSE);
+		s_own = s_sock != INVALID_SOCKET && s_sock != 0;
+		if (!s_own)
+			Con_Printf("sv_ls_voice_feed: no socket of its own on 127.0.0.1; using the server's\n");
+	}
+	if (!s_own)
+	{
+		NET_SendPacket(NS_SERVER, 9 + len, buf, s_to);
+		return;
+	}
+	struct sockaddr addr;
+	NetadrToSockadr(&s_to, &addr);
+	CRehldsPlatformHolder::get()->sendto(s_sock, (const char *)buf, 9 + len, 0, &addr, sizeof(addr));
 }
 
 void LsVoice_Init()
