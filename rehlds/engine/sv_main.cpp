@@ -3741,6 +3741,217 @@ void SV_Rcon(netadr_t *net_from_)
 	SV_EndRedirect();
 }
 
+// Loner-Strike: server queries on a server that isn't on Steam's list.
+// Steam's library answers A2S_INFO, A2S_PLAYER and A2S_RULES only while it advertises the server to
+// Steam's list (heartbeats on). A server started with -nomaster (Loner-Strike's unlisted and LAN
+// servers) answered none of them: a friend's favorites and history showed it as not responding,
+// the LAN browser never found it, and every status tool saw it as down. While Steam's library
+// doesn't answer them (Steam_GSAnswersQueries), the engine does, in the same formats Steam's
+// library uses; nothing is sent to Steam, so the server stays off Steam's list. sv_ls_queries 0
+// leaves them unanswered, as before.
+cvar_t sv_ls_queries = { "sv_ls_queries", "1", 0, 1.0f, NULL };
+
+// A2S_PLAYER and A2S_RULES answer an address only after it sends back a challenge it was given
+// (S2C_CHALLENGE), as Steam's library does, so a forged sender address can't draw the larger
+// answers at someone else. No state is kept: the challenge is a keyed hash of the address and
+// a 30-second window (the one before still counts).
+static uint32 LsQuery_Challenge(const netadr_t &adr, int windowsAgo)
+{
+	static uint32 s_secret = 0;
+	while (!s_secret)
+		s_secret = ((uint32)RandomLong(0, 0x7fff) << 17) ^ ((uint32)RandomLong(0, 0x7fff) << 2) ^ (uint32)RandomLong(0, 0x7fff);
+
+	uint32 ip = (uint32)adr.ip[0] | ((uint32)adr.ip[1] << 8) | ((uint32)adr.ip[2] << 16) | ((uint32)adr.ip[3] << 24);
+	uint32 window = (uint32)((int64)(realtime / 30.0) - windowsAgo);
+	uint32 h = ip ^ s_secret ^ (window * 0x9E3779B1u);
+	h ^= h >> 16; h *= 0x7FEB352Du;
+	h ^= h >> 15; h *= 0x846CA68Bu;
+	h ^= h >> 16;
+	h ^= s_secret >> 7;
+	if (h == 0 || h == 0xFFFFFFFFu)
+		h = 1;
+	return h;
+}
+
+static void LsQuery_Send(sizebuf_t *buf)
+{
+	if (!(buf->flags & SIZEBUF_OVERFLOWED))
+		NET_SendPacket(NS_SERVER, buf->cursize, buf->data, net_from);
+}
+
+static void LsQuery_SendChallenge()
+{
+	unsigned char data[16];
+	sizebuf_t buf = { "LsQuery_Challenge", SIZEBUF_ALLOW_OVERFLOW, data, sizeof(data), 0 };
+	MSG_WriteLong(&buf, 0xFFFFFFFF);
+	MSG_WriteByte(&buf, S2C_CHALLENGE);
+	MSG_WriteLong(&buf, (int)LsQuery_Challenge(net_from, 0));
+	LsQuery_Send(&buf);
+}
+
+// A2S_INFO: the "I" answer, as Steam's library gives it for this engine
+static void LsQuery_Info()
+{
+	int players = 0, bots = 0;
+	for (int i = 0; i < g_psvs.maxclients; i++)
+	{
+		client_t *cl = &g_psvs.clients[i];
+		if (cl->active || cl->spawned || cl->connected)
+		{
+			players++;
+			if (cl->fakeclient)
+				bots++;
+		}
+	}
+	int maxPlayers = (int)sv_visiblemaxplayers.value;
+	if (maxPlayers < 0)
+		maxPlayers = g_psvs.maxclients;
+
+	char gamedir[MAX_PATH];
+	COM_FileBase(com_gamedir, gamedir);
+	const char *description = gEntityInterface.pfnGetGameDescription ? gEntityInterface.pfnGetGameDescription() : "";
+	bool password = sv_password.string[0] && Q_stricmp(sv_password.string, "none");
+	bool steam = Steam3Server() && CRehldsPlatformHolder::get()->SteamGameServer();
+	int appId = GetGameAppID();
+
+	unsigned char data[2048];
+	sizebuf_t buf = { "LsQuery_Info", SIZEBUF_ALLOW_OVERFLOW, data, sizeof(data), 0 };
+	MSG_WriteLong(&buf, 0xFFFFFFFF);
+	MSG_WriteByte(&buf, 'I');
+	MSG_WriteByte(&buf, PROTOCOL_VERSION);
+	MSG_WriteString(&buf, Cvar_VariableString("hostname"));
+	MSG_WriteString(&buf, g_psv.name);
+	MSG_WriteString(&buf, gamedir);
+	MSG_WriteString(&buf, description ? description : "");
+	MSG_WriteShort(&buf, appId);
+	MSG_WriteByte(&buf, players);
+	MSG_WriteByte(&buf, maxPlayers);
+	MSG_WriteByte(&buf, bots);
+	MSG_WriteByte(&buf, g_pcls.state == ca_dedicated ? 'd' : 'l');
+#ifdef _WIN32
+	MSG_WriteByte(&buf, 'w');
+#else
+	MSG_WriteByte(&buf, 'l');
+#endif
+	MSG_WriteByte(&buf, password ? 1 : 0);
+	MSG_WriteByte(&buf, steam && Steam_GSBSecure() ? 1 : 0);
+	MSG_WriteString(&buf, gpszVersionString);
+
+	// extra data: the game port, the server's Steam ID, its tags (sv_tags) and the game's id
+	const char *tags = sv_tags.string ? sv_tags.string : "";
+	MSG_WriteByte(&buf, 0x80 | 0x20 | 0x01 | (steam ? 0x10 : 0));
+	MSG_WriteShort(&buf, (int)(iphostport.value ? iphostport.value : hostport.value));
+	if (steam)
+	{
+		uint64 id = Steam_GSGetSteamID();
+		MSG_WriteLong(&buf, (int)(uint32)(id & 0xFFFFFFFF));
+		MSG_WriteLong(&buf, (int)(uint32)(id >> 32));
+	}
+	MSG_WriteString(&buf, tags);
+	MSG_WriteLong(&buf, appId);
+	MSG_WriteLong(&buf, 0);
+	LsQuery_Send(&buf);
+}
+
+// A2S_PLAYER: the "D" answer, every player in the game (bots too)
+static void LsQuery_Players()
+{
+	unsigned char data[2048];
+	sizebuf_t buf = { "LsQuery_Players", SIZEBUF_ALLOW_OVERFLOW, data, sizeof(data), 0 };
+	MSG_WriteLong(&buf, 0xFFFFFFFF);
+	MSG_WriteByte(&buf, S2A_PLAYERS);
+	int countAt = buf.cursize;
+	MSG_WriteByte(&buf, 0);
+
+	int count = 0;
+	for (int i = 0; i < g_psvs.maxclients && count < 255; i++)
+	{
+		client_t *cl = &g_psvs.clients[i];
+		if (!cl->active)
+			continue;
+		// (only what fits: a sizebuf that overflows starts again from its first byte)
+		if (buf.cursize + 1 + Q_strlen(cl->name) + 1 + 4 + 4 > buf.maxsize)
+			break;
+		float secs = (cl->connection_started > 0.0 && cl->connection_started <= realtime) ? (float)(realtime - cl->connection_started) : 0.0f;
+		MSG_WriteByte(&buf, 0);
+		MSG_WriteString(&buf, cl->name);
+		MSG_WriteLong(&buf, cl->edict ? (int)cl->edict->v.frags : 0);
+		MSG_WriteFloat(&buf, secs);
+		count++;
+	}
+	data[countAt] = (unsigned char)count;
+	LsQuery_Send(&buf);
+}
+
+// A2S_RULES: the "E" answer, the server's public settings (FCVAR_SERVER), a protected one
+// (a password) only as 1 or 0, as Steam's library has them (CSteam3Server::NotifyOfLevelChange).
+// A long answer goes out in parts (NET_SendPacket splits it).
+static void LsQuery_Rules()
+{
+	static unsigned char data[8192];
+	sizebuf_t buf = { "LsQuery_Rules", SIZEBUF_ALLOW_OVERFLOW, data, sizeof(data), 0 };
+	MSG_WriteLong(&buf, 0xFFFFFFFF);
+	MSG_WriteByte(&buf, S2A_RULES);
+	int countAt = buf.cursize;
+	MSG_WriteShort(&buf, 0);
+
+	int count = 0;
+	for (cvar_t *var = cvar_vars; var; var = var->next)
+	{
+		if (!(var->flags & FCVAR_SERVER))
+			continue;
+		const char *value = var->string ? var->string : "";
+		if (var->flags & FCVAR_PROTECTED)
+			value = (Q_strlen(value) > 0 && Q_stricmp(value, "none")) ? "1" : "0";
+		// (only what fits: a sizebuf that overflows starts again from its first byte)
+		if (buf.cursize + Q_strlen(var->name) + 1 + Q_strlen(value) + 1 > buf.maxsize)
+			break;
+		MSG_WriteString(&buf, var->name);
+		MSG_WriteString(&buf, value);
+		count++;
+	}
+	data[countAt] = (unsigned char)(count & 0xFF);
+	data[countAt + 1] = (unsigned char)((count >> 8) & 0xFF);
+	LsQuery_Send(&buf);
+}
+
+// A query (type is the byte after FF FF FF FF): answered here only while Steam's library doesn't
+static void LsQuery_Answer(char type)
+{
+	if (sv_ls_queries.value == 0.0f || !g_psv.active || Steam_GSAnswersQueries())
+		return;
+
+	const unsigned char *msg = net_message.data;
+	int len = net_message.cursize;
+	if (type == A2S_INFO)
+	{
+		// "TSource Engine Query" (a challenge after it, from newer clients, isn't needed)
+		if (len >= 24 && !Q_memcmp(msg + 5, "Source Engine Query", 19))
+			LsQuery_Info();
+		return;
+	}
+	if (type == A2A_GETCHALLENGE)
+	{
+		LsQuery_SendChallenge();
+		return;
+	}
+	if (type != A2S_PLAYER && type != A2S_RULES)
+		return;
+
+	uint32 given = 0xFFFFFFFFu;
+	if (len >= 9)
+		given = (uint32)msg[5] | ((uint32)msg[6] << 8) | ((uint32)msg[7] << 16) | ((uint32)msg[8] << 24);
+	if (given != LsQuery_Challenge(net_from, 0) && given != LsQuery_Challenge(net_from, 1))
+	{
+		LsQuery_SendChallenge();
+		return;
+	}
+	if (type == A2S_PLAYER)
+		LsQuery_Players();
+	else
+		LsQuery_Rules();
+}
+
 void SV_ConnectionlessPacket(void)
 {
 	char *args;
@@ -3762,7 +3973,11 @@ void SV_ConnectionlessPacket(void)
 	}
 	else if (c[0] == A2A_GETCHALLENGE || c[0] == A2S_INFO || c[0] == A2S_PLAYER || c[0] == A2S_RULES ||
 		c[0] == S2A_LOGSTRING || c[0] == M2S_REQUESTRESTART || c[0] == M2A_CHALLENGE)
+	{
+		// Loner-Strike: Steam's library answers these, except on a server not on Steam's list
+		LsQuery_Answer(c[0]);
 		return;
+	}
 
 	else if (!Q_stricmp(c, "log"))
 	{
@@ -8483,6 +8698,7 @@ void SV_Init(void)
 	LsVoice_Init();
 	Cvar_RegisterVariable(&rcon_password);
 	Cvar_RegisterVariable(&sv_enableoldqueries);
+	Cvar_RegisterVariable(&sv_ls_queries);	// Loner-Strike
 	Cvar_RegisterVariable(&mp_consistency);
 	Cvar_RegisterVariable(&sv_instancedbaseline);
 	Cvar_RegisterVariable(&sv_contact);

@@ -322,6 +322,7 @@ extern delta_t *g_peventdelta;
 
 extern cvar_t rcon_password;
 extern cvar_t sv_enableoldqueries;
+extern cvar_t sv_ls_queries;	// Loner-Strike
 extern cvar_t sv_instancedbaseline;
 extern cvar_t sv_contact;
 extern cvar_t sv_maxupdaterate;
