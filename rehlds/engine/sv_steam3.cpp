@@ -834,6 +834,16 @@ qboolean Steam_GSBLoggedOn()
 	return Steam3Server()->BLoggedOn() && CRehldsPlatformHolder::get()->SteamGameServer()->BLoggedOn();
 }
 
+// Loner-Strike: whether Steam's library answers server queries (A2S_INFO, A2S_PLAYER, A2S_RULES)
+// for this server. It does only while it advertises the server to Steam's list, with heartbeats
+// on (Activate, setmaster): a server started with -nomaster answered none of them (sv_main.cpp's
+// LsQuery_Answer answers them then).
+bool Steam_GSAnswersQueries()
+{
+	return s_Steam3Server && s_Steam3Server->BLoggedOn() && CRehldsPlatformHolder::get()->SteamGameServer()
+		&& !gfNoMasterServer && g_psvs.maxclients > 1;
+}
+
 qboolean Steam_GSBSecurePreference()
 {
 	return Steam3Server()->BWantsSecure();
@@ -924,14 +934,16 @@ void Master_SetMaster_f()
 			if (gfNoMasterServer)
 			{
 				gfNoMasterServer = FALSE;
-				CRehldsPlatformHolder::get()->SteamGameServer()->EnableHeartbeats(gfNoMasterServer != 0);
+				// Loner-Strike: heartbeats on (it passed gfNoMasterServer != 0, which turned them off)
+				CRehldsPlatformHolder::get()->SteamGameServer()->EnableHeartbeats(gfNoMasterServer == 0);
 			}
 		}
 	}
 	else
 	{
 		gfNoMasterServer = TRUE;
-		CRehldsPlatformHolder::get()->SteamGameServer()->EnableHeartbeats(gfNoMasterServer != 0);
+		// Loner-Strike: heartbeats off (it passed gfNoMasterServer != 0, which turned them on)
+		CRehldsPlatformHolder::get()->SteamGameServer()->EnableHeartbeats(gfNoMasterServer == 0);
 	}
 }
 

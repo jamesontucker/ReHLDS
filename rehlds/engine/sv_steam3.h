@@ -156,6 +156,7 @@ uint64 Steam_GSGetSteamID();
 qboolean Steam_GSBSecure();
 qboolean Steam_GSBLoggedOn();
 qboolean Steam_GSBSecurePreference();
+bool Steam_GSAnswersQueries();	// Loner-Strike
 TSteamGlobalUserID Steam_Steam3IDtoSteam2(uint64 unSteamID);
 uint64 Steam_StringToSteamID(const char *pStr);
 const char *Steam_GetGSUniverse();

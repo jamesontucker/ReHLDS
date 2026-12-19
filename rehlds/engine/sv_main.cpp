@@ -28,6 +28,15 @@
 
 #include "precompiled.h"
 
+// Loner-Strike: the operating system's random numbers, for the server-query challenge's secret
+#ifdef _WIN32
+#include <bcrypt.h>
+#pragma comment(lib, "bcrypt.lib")
+#else
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+
 typedef struct full_packet_entities_s
 {
 	int num_entities;
@@ -3741,6 +3750,375 @@ void SV_Rcon(netadr_t *net_from_)
 	SV_EndRedirect();
 }
 
+// Loner-Strike: server queries on a server that isn't on Steam's list.
+// Steam's library answers A2S_INFO, A2S_PLAYER and A2S_RULES only while it advertises the server to
+// Steam's list (heartbeats on). A server started with -nomaster (Loner-Strike's unlisted and LAN
+// servers) answered none of them: a friend's favorites and history showed it as not responding,
+// the LAN browser never found it, and every status tool saw it as down. While Steam's library
+// doesn't answer them (Steam_GSAnswersQueries), the engine does, in the same formats Steam's
+// library uses; nothing is sent to Steam, so the server stays off Steam's list.
+// Every answer needs a challenge first (S2C_CHALLENGE, sent back after the request), A2S_INFO too:
+// the challenge is smaller than any request, so a forged sender address can't make the server
+// send someone else more than it was sent. Steam's server browser (the game's Internet, Favorites,
+// History and LAN tabs) and Loner-Strike's own tools send it back.
+//   sv_ls_queries 0: unanswered, as before
+//   sv_ls_queries 1: answered, after the challenge (the default)
+//   sv_ls_queries 2: as 1, and an A2S_INFO without the challenge is answered too, for a game too old
+//                    to send it back, at most LSQUERY_OPEN_PER_SEC a second to one address and
+//                    LSQUERY_OPEN_ALL_PER_SEC to all (the answer is about four times the request)
+cvar_t sv_ls_queries = { "sv_ls_queries", "1", 0, 1.0f, NULL };
+
+// The challenge: SipHash-2-4 of the sender's address and port and a 30-second window (the window
+// before still counts), keyed with 128 bits from the operating system's random numbers, a new key
+// every 10 minutes (the one before still counts). No state is kept per sender.
+const double LSQUERY_WINDOW_SECS = 30.0;
+const double LSQUERY_KEY_SECS = 600.0;
+
+static inline uint64 LsQuery_Rotl(uint64 x, int b)
+{
+	return (x << b) | (x >> (64 - b));
+}
+
+#define LSQUERY_SIPROUND \
+	do { \
+		v0 += v1; v1 = LsQuery_Rotl(v1, 13); v1 ^= v0; v0 = LsQuery_Rotl(v0, 32); \
+		v2 += v3; v3 = LsQuery_Rotl(v3, 16); v3 ^= v2; \
+		v0 += v3; v3 = LsQuery_Rotl(v3, 21); v3 ^= v0; \
+		v2 += v1; v1 = LsQuery_Rotl(v1, 17); v1 ^= v2; v2 = LsQuery_Rotl(v2, 32); \
+	} while (0)
+
+// SipHash-2-4 (Aumasson and Bernstein), the reference algorithm
+static uint64 LsQuery_SipHash(const uint64 key[2], const unsigned char *in, int len)
+{
+	uint64 v0 = 0x736f6d6570736575ULL ^ key[0];
+	uint64 v1 = 0x646f72616e646f6dULL ^ key[1];
+	uint64 v2 = 0x6c7967656e657261ULL ^ key[0];
+	uint64 v3 = 0x7465646279746573ULL ^ key[1];
+	int whole = len - (len % 8);
+	for (int i = 0; i < whole; i += 8)
+	{
+		uint64 m = 0;
+		for (int j = 0; j < 8; j++)
+			m |= (uint64)in[i + j] << (8 * j);
+		v3 ^= m;
+		LSQUERY_SIPROUND;
+		LSQUERY_SIPROUND;
+		v0 ^= m;
+	}
+	uint64 last = (uint64)(len & 0xFF) << 56;
+	for (int j = 0; j < len % 8; j++)
+		last |= (uint64)in[whole + j] << (8 * j);
+	v3 ^= last;
+	LSQUERY_SIPROUND;
+	LSQUERY_SIPROUND;
+	v0 ^= last;
+	v2 ^= 0xFF;
+	LSQUERY_SIPROUND;
+	LSQUERY_SIPROUND;
+	LSQUERY_SIPROUND;
+	LSQUERY_SIPROUND;
+	return v0 ^ v1 ^ v2 ^ v3;
+}
+
+static bool LsQuery_Random(void *out, int len)
+{
+#ifdef _WIN32
+	return BCryptGenRandom(NULL, (PUCHAR)out, (ULONG)len, BCRYPT_USE_SYSTEM_PREFERRED_RNG) >= 0;
+#else
+	int fd = open("/dev/urandom", O_RDONLY);
+	if (fd < 0)
+		return false;
+	unsigned char *p = (unsigned char *)out;
+	int got = 0;
+	while (got < len)
+	{
+		int n = (int)read(fd, p + got, len - got);
+		if (n <= 0)
+			break;
+		got += n;
+	}
+	close(fd);
+	return got == len;
+#endif
+}
+
+// [0] the key now, [1] the one before
+static uint64 g_LsQueryKeys[2][2];
+static double g_LsQueryKeyAt = 0.0;
+static bool g_LsQueryHaveKey = false;
+
+// False while there's no key (the system's random numbers failed): nothing is answered then
+static bool LsQuery_Keys()
+{
+	if (g_LsQueryHaveKey && realtime >= g_LsQueryKeyAt && realtime - g_LsQueryKeyAt < LSQUERY_KEY_SECS)
+		return true;
+
+	uint64 fresh[2];
+	if (!LsQuery_Random(fresh, sizeof(fresh)))
+	{
+		static bool s_said = false;
+		if (!s_said)
+			Con_Printf("sv_ls_queries: no random numbers from the system; server queries go unanswered\n");
+		s_said = true;
+		return g_LsQueryHaveKey;	// (the key it has stays until a new one can be made)
+	}
+	Q_memcpy(g_LsQueryKeys[1], g_LsQueryHaveKey ? g_LsQueryKeys[0] : fresh, sizeof(fresh));
+	Q_memcpy(g_LsQueryKeys[0], fresh, sizeof(fresh));
+	g_LsQueryKeyAt = realtime;
+	g_LsQueryHaveKey = true;
+	return true;
+}
+
+static uint32 LsQuery_Challenge(const netadr_t &adr, int key, int windowsAgo)
+{
+	uint32 window = (uint32)((int64)(realtime / LSQUERY_WINDOW_SECS) - windowsAgo);
+	unsigned char in[10];
+	Q_memcpy(in, adr.ip, 4);
+	Q_memcpy(in + 4, &adr.port, 2);
+	in[6] = window & 0xFF;
+	in[7] = (window >> 8) & 0xFF;
+	in[8] = (window >> 16) & 0xFF;
+	in[9] = (window >> 24) & 0xFF;
+	uint32 c = (uint32)LsQuery_SipHash(g_LsQueryKeys[key], in, sizeof(in));
+	// (never what a request without one carries)
+	if (c == 0 || c == 0xFFFFFFFFu)
+		c = 1;
+	return c;
+}
+
+static bool LsQuery_ChallengeOk(uint32 given)
+{
+	for (int key = 0; key < 2; key++)
+		for (int ago = 0; ago < 2; ago++)
+			if (given == LsQuery_Challenge(net_from, key, ago))
+				return true;
+	return false;
+}
+
+// sv_ls_queries 2: whether an A2S_INFO without the challenge may be answered now
+const int LSQUERY_OPEN_PER_SEC = 2;
+const int LSQUERY_OPEN_ALL_PER_SEC = 50;
+
+static bool LsQuery_OpenInfoAllowed()
+{
+	struct Slot { unsigned char ip[4]; int second; int count; };
+	static Slot s_slots[256];
+	static int s_second = -1, s_all = 0;
+
+	int second = (int)realtime;
+	if (second != s_second)
+	{
+		s_second = second;
+		s_all = 0;
+	}
+	if (s_all >= LSQUERY_OPEN_ALL_PER_SEC)
+		return false;
+
+	unsigned int h = (net_from.ip[0] * 31u + net_from.ip[1]) * 31u + net_from.ip[2];
+	Slot &slot = s_slots[(h * 31u + net_from.ip[3]) & 0xFF];
+	if (slot.second != second || Q_memcmp(slot.ip, net_from.ip, 4))
+	{
+		Q_memcpy(slot.ip, net_from.ip, 4);
+		slot.second = second;
+		slot.count = 0;
+	}
+	if (slot.count >= LSQUERY_OPEN_PER_SEC)
+		return false;
+	slot.count++;
+	s_all++;
+	return true;
+}
+
+static void LsQuery_Send(sizebuf_t *buf)
+{
+	if (!(buf->flags & SIZEBUF_OVERFLOWED))
+		NET_SendPacket(NS_SERVER, buf->cursize, buf->data, net_from);
+}
+
+static void LsQuery_SendChallenge()
+{
+	unsigned char data[16];
+	sizebuf_t buf = { "LsQuery_Challenge", SIZEBUF_ALLOW_OVERFLOW, data, sizeof(data), 0 };
+	MSG_WriteLong(&buf, 0xFFFFFFFF);
+	MSG_WriteByte(&buf, S2C_CHALLENGE);
+	MSG_WriteLong(&buf, (int)LsQuery_Challenge(net_from, 0, 0));
+	LsQuery_Send(&buf);
+}
+
+// A2S_INFO: the "I" answer, as Steam's library gives it for this engine
+static void LsQuery_Info()
+{
+	int players = 0, bots = 0;
+	for (int i = 0; i < g_psvs.maxclients; i++)
+	{
+		client_t *cl = &g_psvs.clients[i];
+		if (cl->active || cl->spawned || cl->connected)
+		{
+			players++;
+			if (cl->fakeclient)
+				bots++;
+		}
+	}
+	int maxPlayers = (int)sv_visiblemaxplayers.value;
+	if (maxPlayers < 0)
+		maxPlayers = g_psvs.maxclients;
+
+	char gamedir[MAX_PATH];
+	COM_FileBase(com_gamedir, gamedir);
+	const char *description = gEntityInterface.pfnGetGameDescription ? gEntityInterface.pfnGetGameDescription() : "";
+	bool password = sv_password.string[0] && Q_stricmp(sv_password.string, "none");
+	bool steam = Steam3Server() && CRehldsPlatformHolder::get()->SteamGameServer();
+	int appId = GetGameAppID();
+
+	unsigned char data[2048];
+	sizebuf_t buf = { "LsQuery_Info", SIZEBUF_ALLOW_OVERFLOW, data, sizeof(data), 0 };
+	MSG_WriteLong(&buf, 0xFFFFFFFF);
+	MSG_WriteByte(&buf, 'I');
+	MSG_WriteByte(&buf, PROTOCOL_VERSION);
+	MSG_WriteString(&buf, Cvar_VariableString("hostname"));
+	MSG_WriteString(&buf, g_psv.name);
+	MSG_WriteString(&buf, gamedir);
+	MSG_WriteString(&buf, description ? description : "");
+	MSG_WriteShort(&buf, appId);
+	MSG_WriteByte(&buf, players);
+	MSG_WriteByte(&buf, maxPlayers);
+	MSG_WriteByte(&buf, bots);
+	MSG_WriteByte(&buf, g_pcls.state == ca_dedicated ? 'd' : 'l');
+#ifdef _WIN32
+	MSG_WriteByte(&buf, 'w');
+#else
+	MSG_WriteByte(&buf, 'l');
+#endif
+	MSG_WriteByte(&buf, password ? 1 : 0);
+	MSG_WriteByte(&buf, steam && Steam_GSBSecure() ? 1 : 0);
+	MSG_WriteString(&buf, gpszVersionString);
+
+	// extra data: the game port, the server's Steam ID, its tags (sv_tags) and the game's id
+	const char *tags = sv_tags.string ? sv_tags.string : "";
+	MSG_WriteByte(&buf, 0x80 | 0x20 | 0x01 | (steam ? 0x10 : 0));
+	MSG_WriteShort(&buf, (int)(iphostport.value ? iphostport.value : hostport.value));
+	if (steam)
+	{
+		uint64 id = Steam_GSGetSteamID();
+		MSG_WriteLong(&buf, (int)(uint32)(id & 0xFFFFFFFF));
+		MSG_WriteLong(&buf, (int)(uint32)(id >> 32));
+	}
+	MSG_WriteString(&buf, tags);
+	MSG_WriteLong(&buf, appId);
+	MSG_WriteLong(&buf, 0);
+	LsQuery_Send(&buf);
+}
+
+// A2S_PLAYER: the "D" answer, every player in the game (bots too)
+static void LsQuery_Players()
+{
+	unsigned char data[2048];
+	sizebuf_t buf = { "LsQuery_Players", SIZEBUF_ALLOW_OVERFLOW, data, sizeof(data), 0 };
+	MSG_WriteLong(&buf, 0xFFFFFFFF);
+	MSG_WriteByte(&buf, S2A_PLAYERS);
+	int countAt = buf.cursize;
+	MSG_WriteByte(&buf, 0);
+
+	int count = 0;
+	for (int i = 0; i < g_psvs.maxclients && count < 255; i++)
+	{
+		client_t *cl = &g_psvs.clients[i];
+		if (!cl->active)
+			continue;
+		// (only what fits: a sizebuf that overflows starts again from its first byte)
+		if (buf.cursize + 1 + Q_strlen(cl->name) + 1 + 4 + 4 > buf.maxsize)
+			break;
+		float secs = (cl->connection_started > 0.0 && cl->connection_started <= realtime) ? (float)(realtime - cl->connection_started) : 0.0f;
+		MSG_WriteByte(&buf, 0);
+		MSG_WriteString(&buf, cl->name);
+		MSG_WriteLong(&buf, cl->edict ? (int)cl->edict->v.frags : 0);
+		MSG_WriteFloat(&buf, secs);
+		count++;
+	}
+	data[countAt] = (unsigned char)count;
+	LsQuery_Send(&buf);
+}
+
+// A2S_RULES: the "E" answer, the server's public settings (FCVAR_SERVER), a protected one
+// (a password) only as 1 or 0, as Steam's library has them (CSteam3Server::NotifyOfLevelChange).
+// A long answer goes out in parts (NET_SendPacket splits it).
+static void LsQuery_Rules()
+{
+	static unsigned char data[8192];
+	sizebuf_t buf = { "LsQuery_Rules", SIZEBUF_ALLOW_OVERFLOW, data, sizeof(data), 0 };
+	MSG_WriteLong(&buf, 0xFFFFFFFF);
+	MSG_WriteByte(&buf, S2A_RULES);
+	int countAt = buf.cursize;
+	MSG_WriteShort(&buf, 0);
+
+	int count = 0;
+	for (cvar_t *var = cvar_vars; var; var = var->next)
+	{
+		if (!(var->flags & FCVAR_SERVER))
+			continue;
+		const char *value = var->string ? var->string : "";
+		if (var->flags & FCVAR_PROTECTED)
+			value = (Q_strlen(value) > 0 && Q_stricmp(value, "none")) ? "1" : "0";
+		// (only what fits: a sizebuf that overflows starts again from its first byte)
+		if (buf.cursize + Q_strlen(var->name) + 1 + Q_strlen(value) + 1 > buf.maxsize)
+			break;
+		MSG_WriteString(&buf, var->name);
+		MSG_WriteString(&buf, value);
+		count++;
+	}
+	data[countAt] = (unsigned char)(count & 0xFF);
+	data[countAt + 1] = (unsigned char)((count >> 8) & 0xFF);
+	LsQuery_Send(&buf);
+}
+
+// The four bytes at msg + at as a challenge, or 0xFFFFFFFF (none) when the request is shorter
+static uint32 LsQuery_Given(const unsigned char *msg, int len, int at)
+{
+	if (len < at + 4)
+		return 0xFFFFFFFFu;
+	return (uint32)msg[at] | ((uint32)msg[at + 1] << 8) | ((uint32)msg[at + 2] << 16) | ((uint32)msg[at + 3] << 24);
+}
+
+// A query (type is the byte after FF FF FF FF): answered here only while Steam's library doesn't
+static void LsQuery_Answer(char type)
+{
+	if (sv_ls_queries.value == 0.0f || !g_psv.active || Steam_GSAnswersQueries() || !LsQuery_Keys())
+		return;
+
+	const unsigned char *msg = net_message.data;
+	int len = net_message.cursize;
+	if (type == A2S_INFO)
+	{
+		// "TSource Engine Query\0" (25 bytes), then the challenge
+		if (len < 25 || Q_memcmp(msg + 5, "Source Engine Query", 20))
+			return;
+		if (LsQuery_ChallengeOk(LsQuery_Given(msg, len, 25)))
+			LsQuery_Info();
+		else if (sv_ls_queries.value == 2.0f && len == 25 && LsQuery_OpenInfoAllowed())
+			LsQuery_Info();
+		else
+			LsQuery_SendChallenge();
+		return;
+	}
+	if (type == A2A_GETCHALLENGE)
+	{
+		LsQuery_SendChallenge();
+		return;
+	}
+	if (type != A2S_PLAYER && type != A2S_RULES)
+		return;
+
+	if (!LsQuery_ChallengeOk(LsQuery_Given(msg, len, 5)))
+	{
+		LsQuery_SendChallenge();
+		return;
+	}
+	if (type == A2S_PLAYER)
+		LsQuery_Players();
+	else
+		LsQuery_Rules();
+}
+
 void SV_ConnectionlessPacket(void)
 {
 	char *args;
@@ -3762,7 +4140,11 @@ void SV_ConnectionlessPacket(void)
 	}
 	else if (c[0] == A2A_GETCHALLENGE || c[0] == A2S_INFO || c[0] == A2S_PLAYER || c[0] == A2S_RULES ||
 		c[0] == S2A_LOGSTRING || c[0] == M2S_REQUESTRESTART || c[0] == M2A_CHALLENGE)
+	{
+		// Loner-Strike: Steam's library answers these, except on a server not on Steam's list
+		LsQuery_Answer(c[0]);
 		return;
+	}
 
 	else if (!Q_stricmp(c, "log"))
 	{
@@ -8483,6 +8865,7 @@ void SV_Init(void)
 	LsVoice_Init();
 	Cvar_RegisterVariable(&rcon_password);
 	Cvar_RegisterVariable(&sv_enableoldqueries);
+	Cvar_RegisterVariable(&sv_ls_queries);	// Loner-Strike
 	Cvar_RegisterVariable(&mp_consistency);
 	Cvar_RegisterVariable(&sv_instancedbaseline);
 	Cvar_RegisterVariable(&sv_contact);
