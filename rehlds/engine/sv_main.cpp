@@ -1561,7 +1561,8 @@ void SV_New_f(void)
 #ifdef REHLDS_FIXES
 	// DoS hardening: refresh the dlfile token bucket, the client is about to
 	// request the resources it is missing on this map (issue #1200).
-	g_DlFileRateLimiter.ClientConnected(host_client - g_psvs.clients);
+	// Loner-Strike: once per map, and the dropped-request count kept ('new' is the client's to send)
+	g_DlFileRateLimiter.ClientNew(host_client - g_psvs.clients, g_psvs.spawncount);
 #endif
 
 	SZ_Clear(&host_client->netchan.message);

@@ -185,10 +185,11 @@ TEST(FileTransferActiveDetection, Download, 1000)
 }
 
 // The dlfile token bucket absorbs a full connect batch and drops requests
-// once it runs dry; tokens are restored over time and on every 'new' (issue #1200).
+// once it runs dry; tokens are restored over time, on a connect and once per map on 'new' (issue #1200).
 TEST(DlFileTokenBucket, Download, 1000)
 {
 	g_psv.num_resources = 0;
+	g_psvs.spawncount = 1;
 	realtime = 1000.0;
 	g_DlFileRateLimiter.ClientConnected(0);
 
@@ -201,9 +202,47 @@ TEST(DlFileTokenBucket, Download, 1000)
 	realtime += 0.5;
 	CHECK("Refilled token should be available", !g_DlFileRateLimiter.DlFileIssued(0));
 
-	// every 'new' refreshes the bucket for the next map batch
+	// a connect refreshes the bucket
 	g_DlFileRateLimiter.ClientConnected(0);
 	for (int i = 0; i < 16; i++)
 		CHECK("Reset should restore the bucket", !g_DlFileRateLimiter.DlFileIssued(0));
 	CHECK("Bucket is empty again after the batch", g_DlFileRateLimiter.DlFileIssued(0));
+
+	// Loner-Strike: a 'new' on the same map (the client may send it at will) refills nothing
+	g_DlFileRateLimiter.ClientNew(0, 1);
+	CHECK("'new' on the same map must not refill the bucket", g_DlFileRateLimiter.DlFileIssued(0));
+	g_DlFileRateLimiter.ClientNew(0, 1);
+	CHECK("Another 'new' on the same map must not refill it either", g_DlFileRateLimiter.DlFileIssued(0));
+
+	// a new map (spawn count) refills it once for the map's batch
+	g_DlFileRateLimiter.ClientNew(0, 2);
+	for (int i = 0; i < 16; i++)
+		CHECK("A new map should restore the bucket", !g_DlFileRateLimiter.DlFileIssued(0));
+	CHECK("Bucket is empty again after the new map's batch", g_DlFileRateLimiter.DlFileIssued(0));
+	g_DlFileRateLimiter.ClientNew(0, 2);
+	CHECK("'new' again on that map must not refill it", g_DlFileRateLimiter.DlFileIssued(0));
+}
+
+// Loner-Strike: 'new' keeps the dropped-request count, so a client that floods dlfile and
+// sends 'new' in between is still kicked (MAX_DLFILE_EMPTY_STRIKES, 100, dropped in a row)
+TEST(DlFileStrikesKeptAcrossNew, Download, 1000)
+{
+	g_psv.num_resources = 0;
+	g_psvs.spawncount = 5;
+	realtime = 2000.0;
+	g_DlFileRateLimiter.ClientConnected(0);
+	for (int i = 0; i < 16; i++)
+		CHECK("Bucket should hold the whole connect batch", !g_DlFileRateLimiter.DlFileIssued(0));
+
+	// 99 dropped requests (one short of the kick, which needs a real client), with a 'new' every 10
+	for (int i = 0; i < 99; i++)
+	{
+		if (i % 10 == 9)
+			g_DlFileRateLimiter.ClientNew(0, 5);
+		CHECK("Empty bucket must keep dropping across 'new'", g_DlFileRateLimiter.DlFileIssued(0));
+	}
+
+	// (end with a clean bucket for whatever runs next)
+	g_DlFileRateLimiter.ClientConnected(0);
+	CHECK("A connect restores the bucket", !g_DlFileRateLimiter.DlFileIssued(0));
 }

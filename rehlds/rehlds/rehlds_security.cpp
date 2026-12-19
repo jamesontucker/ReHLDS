@@ -203,6 +203,7 @@ CDlFileRateLimiter::CDlFileRateLimiter() {
 	Q_memset(m_Tokens, 0, sizeof(m_Tokens));
 	Q_memset(m_LastRefillTime, 0, sizeof(m_LastRefillTime));
 	Q_memset(m_EmptyStrikes, 0, sizeof(m_EmptyStrikes));
+	Q_memset(m_RefillSpawnCount, 0, sizeof(m_RefillSpawnCount));
 }
 
 float CDlFileRateLimiter::GetBucketCapacity() {
@@ -217,6 +218,18 @@ void CDlFileRateLimiter::ClientConnected(unsigned int clientId) {
 	m_Tokens[clientId] = GetBucketCapacity();
 	m_LastRefillTime[clientId] = realtime;
 	m_EmptyStrikes[clientId] = 0;
+	m_RefillSpawnCount[clientId] = g_psvs.spawncount;
+}
+
+void CDlFileRateLimiter::ClientNew(unsigned int clientId, int spawnCount) {
+	// (once per map; the dropped-request count stays)
+	if (m_RefillSpawnCount[clientId] == spawnCount) {
+		return;
+	}
+
+	m_RefillSpawnCount[clientId] = spawnCount;
+	m_Tokens[clientId] = GetBucketCapacity();
+	m_LastRefillTime[clientId] = realtime;
 }
 
 qboolean CDlFileRateLimiter::DlFileIssued(unsigned int clientId) {

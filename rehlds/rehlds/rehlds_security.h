@@ -49,6 +49,12 @@ public:
 	// must be dropped because the client's bucket is empty.
 	qboolean DlFileIssued(unsigned int clientId);
 	void ClientConnected(unsigned int clientId);
+	// Loner-Strike: the client's 'new' (SV_New_f). The bucket is refilled for the map's
+	// resources only once per map (spawn count): a client sends 'new' (or a 'spawn' with a
+	// stale spawn count, which runs 'new' again) whenever it likes, and refilling on every one,
+	// with the dropped-request count back at 0, meant a flooder was never kicked. The count of
+	// dropped requests is kept either way.
+	void ClientNew(unsigned int clientId, int spawnCount);
 
 private:
 	float GetBucketCapacity();
@@ -58,6 +64,7 @@ private:
 	float m_Tokens[MAX_CLIENTS];
 	double m_LastRefillTime[MAX_CLIENTS];
 	unsigned int m_EmptyStrikes[MAX_CLIENTS];
+	int m_RefillSpawnCount[MAX_CLIENTS];	// Loner-Strike: the map (spawn count) last refilled for
 };
 
 extern CDlFileRateLimiter g_DlFileRateLimiter;
