@@ -4165,8 +4165,12 @@ void SV_ConnectionlessPacket(void)
 	else if (c[0] == A2A_GETCHALLENGE || c[0] == A2S_INFO || c[0] == A2S_PLAYER || c[0] == A2S_RULES ||
 		c[0] == S2A_LOGSTRING || c[0] == M2S_REQUESTRESTART || c[0] == M2A_CHALLENGE)
 	{
+#ifdef REHLDS_FIXES
 		// Loner-Strike: Steam's library answers these, except on a server not on Steam's list
+		// (not in the build without the fixes, which CI's test demos play: they replay the original
+		// engine's calls one by one, and an answer the original never sent ends the replay)
 		LsQuery_Answer(c[0]);
+#endif
 		return;
 	}
 
