@@ -94,10 +94,13 @@ void CSteam3Server::OnGSClientDeny(GSClientDeny_t *pGSClientDeny)
 	client_t* cl = CSteam3Server::ClientFindFromSteamID(pGSClientDeny->m_SteamID);
 	if (cl)
 		OnGSClientDenyHelper(cl, pGSClientDeny->m_eDenyReason, pGSClientDeny->m_rgchOptionalText);
+	else
+		Con_Printf("Steam denied a user that isn't a player here (reason %d): nobody dropped\n", pGSClientDeny->m_eDenyReason);
 }
 
 void CSteam3Server::OnGSClientDenyHelper(client_t *cl, EDenyReason eDenyReason, const char *pchOptionalText)
 {
+	Con_Printf("Steam denies %s (reason %d)\n", cl->name, eDenyReason);
 	switch (eDenyReason)
 	{
 	case k_EDenyInvalidVersion:
@@ -203,6 +206,8 @@ void CSteam3Server::OnGSClientKick(GSClientKick_t *pGSClientKick)
 	client_t* cl = CSteam3Server::ClientFindFromSteamID(pGSClientKick->m_SteamID);
 	if (cl)
 		CSteam3Server::OnGSClientDenyHelper(cl, pGSClientKick->m_eDenyReason, 0);
+	else
+		Con_Printf("Steam kicked a user that isn't a player here (reason %d): nobody dropped\n", pGSClientKick->m_eDenyReason);
 }
 
 client_t *CSteam3Server::ClientFindFromSteamID(CSteamID &steamIDFind)
@@ -214,6 +219,13 @@ client_t *CSteam3Server::ClientFindFromSteamID(CSteamID &steamIDFind)
 			continue;
 
 		if (cl->network_userid.idtype != AUTH_IDTYPE_STEAM)
+			continue;
+
+		// (a bot is never a Steam user: its id is an unauthenticated one the engine asked for, and
+		// Steam's deny or kick for it - every bot at once when a person reconnected to a LAN server,
+		// "Client dropped by server" - isn't about anyone playing; Loner-Strike: Career nights lost
+		// both clans' bots on a rejoin and they came back on mixed teams)
+		if (cl->fakeclient)
 			continue;
 
 		if (steamIDFind == cl->network_userid.m_SteamID)
