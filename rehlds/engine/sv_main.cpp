@@ -3761,7 +3761,9 @@ void SV_Rcon(netadr_t *net_from_)
 // Every answer needs a challenge first (S2C_CHALLENGE, sent back after the request), A2S_INFO too:
 // the challenge is smaller than any request, so a forged sender address can't make the server
 // send someone else more than it was sent. Steam's server browser (the game's Internet, Favorites,
-// History and LAN tabs) and Loner-Strike's own tools send it back.
+// History and LAN tabs) and Loner-Strike's own tools send it back. A challenge goes only to a
+// request at least as long as it (a bare 5-byte A2A_GETCHALLENGE or A2S_PLAYER gets nothing), at
+// most LSQUERY_CHALLENGE_PER_SEC a second to one address and LSQUERY_CHALLENGE_ALL_PER_SEC to all.
 //   sv_ls_queries 0: unanswered, as before
 //   sv_ls_queries 1: answered, after the challenge (the default)
 //   sv_ls_queries 2: as 1, and an A2S_INFO without the challenge is answered too, for a game too old
@@ -3896,37 +3898,53 @@ static bool LsQuery_ChallengeOk(uint32 given)
 	return false;
 }
 
-// sv_ls_queries 2: whether an A2S_INFO without the challenge may be answered now
+// sv_ls_queries 2: how many A2S_INFO without the challenge are answered a second
 const int LSQUERY_OPEN_PER_SEC = 2;
 const int LSQUERY_OPEN_ALL_PER_SEC = 50;
+// how many challenges (S2C_CHALLENGE) are sent a second: a query round of the server browser or a
+// status tool takes up to three (info, players, rules), several people behind one address more
+const int LSQUERY_CHALLENGE_PER_SEC = 16;
+const int LSQUERY_CHALLENGE_ALL_PER_SEC = 1000;
+// the shortest request a challenge answers: the challenge itself (FF FF FF FF 'A' and 4 bytes), so
+// a forged sender address never gets more back than was sent (A2S_PLAYER and A2S_RULES carry
+// FF FF FF FF or the challenge, 9 bytes, A2S_INFO 25; a bare A2A_GETCHALLENGE "W" only padded)
+const int LSQUERY_CHALLENGE_LEN = 9;
 
-static bool LsQuery_OpenInfoAllowed()
+// A budget a second for one sender address and for all of them: a small table, nothing per sender
+// kept beyond it (two addresses in one slot share it)
+struct LsQueryBudget
 {
-	struct Slot { unsigned char ip[4]; int second; int count; };
-	static Slot s_slots[256];
-	static int s_second = -1, s_all = 0;
+	int perSender, all;
+	struct Slot { unsigned char ip[4]; int second; int count; } slots[256];
+	int second, used;
+};
 
+static LsQueryBudget g_LsQueryOpenInfo = { LSQUERY_OPEN_PER_SEC, LSQUERY_OPEN_ALL_PER_SEC };
+static LsQueryBudget g_LsQueryChallenges = { LSQUERY_CHALLENGE_PER_SEC, LSQUERY_CHALLENGE_ALL_PER_SEC };
+
+static bool LsQuery_Allowed(LsQueryBudget &b)
+{
 	int second = (int)realtime;
-	if (second != s_second)
+	if (second != b.second)
 	{
-		s_second = second;
-		s_all = 0;
+		b.second = second;
+		b.used = 0;
 	}
-	if (s_all >= LSQUERY_OPEN_ALL_PER_SEC)
+	if (b.used >= b.all)
 		return false;
 
 	unsigned int h = (net_from.ip[0] * 31u + net_from.ip[1]) * 31u + net_from.ip[2];
-	Slot &slot = s_slots[(h * 31u + net_from.ip[3]) & 0xFF];
+	LsQueryBudget::Slot &slot = b.slots[(h * 31u + net_from.ip[3]) & 0xFF];
 	if (slot.second != second || Q_memcmp(slot.ip, net_from.ip, 4))
 	{
 		Q_memcpy(slot.ip, net_from.ip, 4);
 		slot.second = second;
 		slot.count = 0;
 	}
-	if (slot.count >= LSQUERY_OPEN_PER_SEC)
+	if (slot.count >= b.perSender)
 		return false;
 	slot.count++;
-	s_all++;
+	b.used++;
 	return true;
 }
 
@@ -3936,8 +3954,13 @@ static void LsQuery_Send(sizebuf_t *buf)
 		NET_SendPacket(NS_SERVER, buf->cursize, buf->data, net_from);
 }
 
-static void LsQuery_SendChallenge()
+// The challenge, for a request at least as long as it (LSQUERY_CHALLENGE_LEN) and within the
+// challenge budget; otherwise nothing
+static void LsQuery_SendChallenge(int requestLen)
 {
+	if (requestLen < LSQUERY_CHALLENGE_LEN || !LsQuery_Allowed(g_LsQueryChallenges))
+		return;
+
 	unsigned char data[16];
 	sizebuf_t buf = { "LsQuery_Challenge", SIZEBUF_ALLOW_OVERFLOW, data, sizeof(data), 0 };
 	MSG_WriteLong(&buf, 0xFFFFFFFF);
@@ -4095,15 +4118,15 @@ static void LsQuery_Answer(char type)
 			return;
 		if (LsQuery_ChallengeOk(LsQuery_Given(msg, len, 25)))
 			LsQuery_Info();
-		else if (sv_ls_queries.value == 2.0f && len == 25 && LsQuery_OpenInfoAllowed())
+		else if (sv_ls_queries.value == 2.0f && len == 25 && LsQuery_Allowed(g_LsQueryOpenInfo))
 			LsQuery_Info();
 		else
-			LsQuery_SendChallenge();
+			LsQuery_SendChallenge(len);
 		return;
 	}
 	if (type == A2A_GETCHALLENGE)
 	{
-		LsQuery_SendChallenge();
+		LsQuery_SendChallenge(len);
 		return;
 	}
 	if (type != A2S_PLAYER && type != A2S_RULES)
@@ -4111,7 +4134,7 @@ static void LsQuery_Answer(char type)
 
 	if (!LsQuery_ChallengeOk(LsQuery_Given(msg, len, 5)))
 	{
-		LsQuery_SendChallenge();
+		LsQuery_SendChallenge(len);
 		return;
 	}
 	if (type == A2S_PLAYER)
